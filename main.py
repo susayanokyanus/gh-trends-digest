@@ -650,6 +650,36 @@ def rank_by_profile(api_key: str, repos: list[dict], profile: str, limit: int = 
     return [t[2] for t in ranked[:limit]]
 
 
+def translate_descriptions(api_key: str, repos: list[dict]) -> None:
+    """
+    Seçilen repoların İngilizce açıklamalarını tek bir Gemini çağrısıyla Türkçeye çevirir.
+    Sonuç repo["description_tr"] alanına yazılır; başarısız olursa orijinal açıklama kalır.
+    """
+    items = [r for r in repos if (r.get("description") or "").strip()]
+    if not items:
+        return
+    lines = [f'{i}. {r["description"]}' for i, r in enumerate(items, start=1)]
+    prompt = (
+        "Aşağıdaki GitHub proje açıklamalarını doğal ve akıcı Türkçeye çevir.\n"
+        "- Proje, ürün ve teknoloji adlarını (ör. LLM, API, Docker) çevirme.\n"
+        "- Emojileri koru, anlam ekleme veya çıkarma.\n"
+        "- Zaten Türkçe olanı aynen bırak.\n"
+        "Sadece JSON dizi döndür, sırayı koru. Biçim: "
+        '[{"i": 1, "tr": "..."}]\n\n' + "\n".join(lines)
+    )
+    try:
+        data = _extract_json(_gemini_call(api_key, prompt, max_tokens=2000, json_mode=True))
+        by_index = {int(d.get("i")): str(d.get("tr", "")).strip() for d in data}
+    except GeminiUnavailable:
+        return
+    except (requests.RequestException, ValueError, TypeError, AttributeError) as e:
+        _warn(f"Açıklamalar Türkçeye çevrilemedi, orijinalleri kullanıldı: {_short_error(e)}")
+        return
+    for i, repo in enumerate(items, start=1):
+        if by_index.get(i):
+            repo["description_tr"] = by_index[i]
+
+
 def guess_use_cases(repo: dict) -> list[str]:
     """
     Depo açıklamasına ve diline göre kaba kullanım alanı tahmini yapar.
@@ -710,7 +740,7 @@ def _build_repo_message(idx: int, repo: dict, gemini_api_key: Optional[str], pro
 
     full_name = repo.get("full_name", "")
     language = repo.get("language") or "Dil belirtilmemiş"
-    description = repo.get("description") or ""
+    description = repo.get("description_tr") or repo.get("description") or ""
     stars_today = repo.get("stars_today") or 0
     url = repo.get("url") or ""
 
@@ -880,6 +910,9 @@ def run(bot_token: str, chat_id: str, gemini_api_key: Optional[str]) -> None:
         selected = rank_by_profile(gemini_api_key, fresh, profile, limit=DIGEST_SIZE)
     else:
         selected = fresh[:DIGEST_SIZE]
+
+    if gemini_api_key and selected:
+        translate_descriptions(gemini_api_key, selected)
 
     for msg in build_messages(selected, gemini_api_key, profile, personalized):
         send_telegram_message(bot_token, chat_id, msg)
