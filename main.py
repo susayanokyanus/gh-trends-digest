@@ -1,6 +1,7 @@
+import json
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Tuple
 from html import escape as html_escape
 
@@ -13,7 +14,24 @@ GITHUB_TRENDING_URL = "https://github.com/trending"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 AI_ENRICH_LIMIT = 5
 GEMINI_DEBUG = os.getenv("GEMINI_DEBUG", "").strip() in {"1", "true", "True", "yes", "YES"}
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-1.5-flash").strip() or "gemini-1.5-flash"
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
+# 404 durumunda sırayla denenecek modeller (eski 1.5 modelleri kapatıldı)
+GEMINI_FALLBACK_MODELS = ["gemini-flash-latest", "gemini-2.5-flash"]
+DIGEST_SIZE = 5  # Telegram'a gönderilecek repo sayısı
+CANDIDATE_LIMIT = 25  # Trending sayfasından değerlendirilecek aday sayısı
+SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_repos.json")
+SEEN_TTL_DAYS = int(os.getenv("SEEN_TTL_DAYS", "90") or 90)  # bu süre içinde gönderilen repo tekrar gelmez
+PROFILE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "profile.txt")
+DRY_RUN = os.getenv("DRY_RUN", "").strip() in {"1", "true", "True", "yes", "YES"}
+
+# Çalışma sırasında oluşan uyarılar; sonda Telegram'a tek mesaj olarak gider.
+WARNINGS: list[str] = []
+
+
+def _warn(msg: str) -> None:
+    print(f"[UYARI] {msg}")
+    if msg not in WARNINGS:
+        WARNINGS.append(msg)
 TELEGRAM_MESSAGE_LIMIT = 3900  # Telegram 4096; biraz pay bırakalım
 AI_TEXT_MAX_CHARS_PER_REPO = 3000  # tek repo çok uzamasın (5 repo gönderiyoruz)
 
@@ -78,7 +96,7 @@ def load_config() -> Tuple[str, str, Optional[str]]:
     return bot_token, chat_id, gemini_api_key
 
 
-def fetch_trending_html() -> str:
+def fetch_trending_html(since: str = "daily") -> str:
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -86,7 +104,7 @@ def fetch_trending_html() -> str:
             "Chrome/123.0 Safari/537.36"
         )
     }
-    response = requests.get(GITHUB_TRENDING_URL, headers=headers, timeout=20)
+    response = requests.get(GITHUB_TRENDING_URL, params={"since": since}, headers=headers, timeout=20)
     response.raise_for_status()
     return response.text
 
@@ -280,7 +298,14 @@ def _normalize_bullets(bullets: list[str], target: int = 4, max_chars: int = 180
     return cleaned
 
 
-def _gemini_generate_content(api_key: str, model: str, prompt: str, timeout_s: int) -> str:
+def _gemini_generate_content(
+    api_key: str,
+    model: str,
+    prompt: str,
+    timeout_s: int,
+    max_tokens: int = 1400,
+    json_mode: bool = False,
+) -> str:
     """
     Gemini REST çağrısı. API key query param yerine header ile gönderilir.
     """
@@ -293,9 +318,11 @@ def _gemini_generate_content(api_key: str, model: str, prompt: str, timeout_s: i
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0.2,
-            "maxOutputTokens": 1400,
+            "maxOutputTokens": max_tokens,
         },
     }
+    if json_mode:
+        payload["generationConfig"]["responseMimeType"] = "application/json"
     resp = requests.post(url, json=payload, headers=headers, timeout=timeout_s)
     resp.raise_for_status()
     data = resp.json()
@@ -312,6 +339,7 @@ def gemini_use_cases(
     repo: dict,
     readme_excerpt: str,
     timeout_s: int = 35,
+    profile: str = "",
 ) -> str:
     """
     Repo açıklaması + README parçasını Gemini'ye gönderip
@@ -320,6 +348,12 @@ def gemini_use_cases(
     name = repo.get("full_name", "")
     desc = repo.get("description", "")
     lang = repo.get("language", "")
+    profile_block = (
+        "Kullanıcı profili (fikirleri ve özeti bu kişinin ilgi alanlarına göre kişiselleştir):\n"
+        f"{profile}\n\n"
+        if profile
+        else ""
+    )
 
     def is_good(text: str) -> bool:
         summary_raw, bullets_raw = _parse_gemini_output(text)
@@ -361,6 +395,7 @@ def gemini_use_cases(
         "1) 'Özet:' ile başlayan TEK bir paragraf yaz (3-4 cümle).\n"
         "2) 'Fikirler:' satırından sonra EN FAZLA 4 maddelik liste ver; her satır '• ' ile başlasın ve 1 cümle olsun.\n"
         "3) 'Fikirler' bölümünü ASLA atlama.\n\n"
+        f"{profile_block}"
         f"Proje adı: {name}\n"
         f"Dil: {lang}\n"
         f"Kısa açıklama: {desc}\n\n"
@@ -371,7 +406,7 @@ def gemini_use_cases(
     try:
         # Bazı hesaplarda model isimleri farklı olabiliyor; 404 alırsak alternatifleri dene.
         model_candidates = [GEMINI_MODEL]
-        for alt in ["gemini-1.5-flash-latest", "gemini-flash-latest", "gemini-1.5-flash-002"]:
+        for alt in GEMINI_FALLBACK_MODELS:
             if alt not in model_candidates:
                 model_candidates.append(alt)
 
@@ -401,8 +436,7 @@ def gemini_use_cases(
 
         text = _clean_llm_text(text)
     except (requests.RequestException, ValueError, KeyError, IndexError) as e:
-        if GEMINI_DEBUG:
-            print(f"[GEMINI_DEBUG] Gemini çağrısı başarısız: {e}")
+        _warn(f"Gemini çağrısı başarısız ({name}): {_short_error(e)}")
         return ""
 
     if not text:
@@ -427,6 +461,7 @@ def gemini_use_cases(
         "• <madde 3>\n"
         "• <madde 4>\n"
         "(En fazla 4 madde. 'Fikirler' olmadan bitirme.)\n\n"
+        f"{profile_block}"
         f"Proje adı: {name}\n"
         f"Dil: {lang}\n"
         f"Kısa açıklama: {desc}\n\n"
@@ -456,11 +491,137 @@ def gemini_use_cases(
                         f"• {b}" for b in bullets_norm
                     )
     except (requests.RequestException, ValueError, KeyError, IndexError) as e:
-        if GEMINI_DEBUG:
-            print(f"[GEMINI_DEBUG] Gemini retry başarısız: {e}")
+        _warn(f"Gemini tekrar denemesi başarısız ({name}): {_short_error(e)}")
 
     # Yine kötü geldiyse: Fikirler olmadan asla bitirme => fallback üret
+    _warn(f"Gemini beklenen formatta yanıt vermedi, yedek fikirler kullanıldı: {name}")
     return fallback_ideas()
+
+
+def _short_error(e: Exception) -> str:
+    """Hata mesajını kısa ve sırsız hale getirir (URL/anahtar sızmasın)."""
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    text = f"{type(e).__name__}" + (f" (HTTP {status})" if status else "")
+    return text
+
+
+def load_profile() -> str:
+    """
+    İlgi profili: önce INTEREST_PROFILE ortam değişkeni, yoksa profile.txt.
+    '#' ile başlayan satırlar yorum sayılır.
+    """
+    env_profile = (os.getenv("INTEREST_PROFILE") or "").strip()
+    if env_profile:
+        return env_profile
+    try:
+        with open(PROFILE_FILE, encoding="utf-8") as f:
+            lines = [ln.rstrip() for ln in f if not ln.lstrip().startswith("#")]
+        return "\n".join(lines).strip()
+    except FileNotFoundError:
+        return ""
+
+
+def load_seen() -> dict[str, str]:
+    """Daha önce gönderilen repoları {full_name: 'YYYY-MM-DD'} olarak yükler."""
+    try:
+        with open(SEEN_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as e:
+        _warn(f"seen_repos.json okunamadı, sıfırdan başlanıyor: {_short_error(e)}")
+        return {}
+
+
+def save_seen(seen: dict[str, str], sent: list[dict]) -> None:
+    """Gönderilenleri ekler, SEEN_TTL_DAYS'ten eski kayıtları temizler ve dosyaya yazar."""
+    today = datetime.now().date()
+    for repo in sent:
+        seen[repo["full_name"].lower()] = today.isoformat()
+    cutoff = today - timedelta(days=SEEN_TTL_DAYS)
+    pruned = {}
+    for name, day in seen.items():
+        try:
+            if datetime.fromisoformat(day).date() >= cutoff:
+                pruned[name] = day
+        except ValueError:
+            continue
+    with open(SEEN_FILE, "w", encoding="utf-8") as f:
+        json.dump(dict(sorted(pruned.items())), f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+
+def filter_unseen(repos: list[dict], seen: dict[str, str]) -> list[dict]:
+    return [r for r in repos if r["full_name"].lower() not in seen]
+
+
+def _extract_json(text: str):
+    text = (text or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        m = re.search(r"\[[\s\S]*\]", text)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
+def rank_by_profile(api_key: str, repos: list[dict], profile: str, limit: int = DIGEST_SIZE) -> list[dict]:
+    """
+    Adayları tek bir Gemini çağrısıyla profile göre 1-10 puanlar ve en uygun `limit` tanesini döndürür.
+    Başarısız olursa trending sırasını korur.
+    """
+    if len(repos) <= 0:
+        return []
+    lines = []
+    for i, r in enumerate(repos, start=1):
+        lines.append(
+            f"{i}. {r['full_name']} | dil: {r.get('language') or '-'} | "
+            f"bugün +{r.get('stars_today') or 0} yıldız | {r.get('description') or '-'}"
+        )
+    prompt = (
+        "Aşağıdaki kullanıcı profiline göre GitHub trend projelerini puanla.\n\n"
+        f"Kullanıcı profili:\n{profile}\n\n"
+        "Projeler:\n" + "\n".join(lines) + "\n\n"
+        "Her proje için 1-10 arası 'score' ver (10 = bu kişi için çok faydalı) ve Türkçe, tek cümlelik, "
+        "en fazla 120 karakterlik 'reason' yaz.\n"
+        "Sadece JSON dizi döndür, başka metin yazma. Biçim:\n"
+        '[{"repo": "owner/name", "score": 8, "reason": "..."}]'
+    )
+    url_models = [GEMINI_MODEL] + [m for m in GEMINI_FALLBACK_MODELS if m != GEMINI_MODEL]
+    try:
+        text = ""
+        for model in url_models:
+            try:
+                text = _gemini_generate_content(api_key, model, prompt, 45, max_tokens=4000, json_mode=True)
+                break
+            except requests.HTTPError as e:
+                if getattr(e.response, "status_code", None) == 404:
+                    continue
+                raise
+        data = _extract_json(text)
+        scores: dict[str, tuple[int, str]] = {}
+        for item in data:
+            name = str(item.get("repo", "")).strip().lower()
+            try:
+                score = int(round(float(item.get("score", 0))))
+            except (TypeError, ValueError):
+                score = 0
+            scores[name] = (max(0, min(10, score)), str(item.get("reason", "")).strip())
+        if not scores:
+            raise ValueError("boş puan listesi")
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as e:
+        _warn(f"Profil puanlaması başarısız, trending sırası kullanıldı: {_short_error(e)}")
+        return repos[:limit]
+
+    ranked = []
+    for idx, r in enumerate(repos):
+        score, reason = scores.get(r["full_name"].lower(), (0, ""))
+        ranked.append((-score, idx, {**r, "score": score, "reason": reason}))
+    ranked.sort(key=lambda t: (t[0], t[1]))
+    return [t[2] for t in ranked[:limit]]
 
 
 def guess_use_cases(repo: dict) -> list[str]:
@@ -518,7 +679,7 @@ def guess_use_cases(repo: dict) -> list[str]:
     return use_cases
 
 
-def _build_repo_message(idx: int, repo: dict, gemini_api_key: Optional[str]) -> str:
+def _build_repo_message(idx: int, repo: dict, gemini_api_key: Optional[str], profile: str = "") -> str:
     use_cases = guess_use_cases(repo)
 
     full_name = repo.get("full_name", "")
@@ -530,9 +691,9 @@ def _build_repo_message(idx: int, repo: dict, gemini_api_key: Optional[str]) -> 
     ai_text = ""
     if gemini_api_key and idx <= AI_ENRICH_LIMIT:
         readme_excerpt = fetch_readme_excerpt(repo["full_name"])
-        ai_text = gemini_use_cases(gemini_api_key, repo, readme_excerpt)
-        if GEMINI_DEBUG and not readme_excerpt:
-            print(f"[GEMINI_DEBUG] README bulunamadı: {repo['full_name']}")
+        ai_text = gemini_use_cases(gemini_api_key, repo, readme_excerpt, profile=profile)
+        if not readme_excerpt:
+            print(f"[BILGI] README bulunamadı: {repo['full_name']}")
 
     parts: list[str] = []
     parts.append(f"<b>{idx}. {_escape(full_name)}</b>  <i>({_escape(language)})</i>")
@@ -542,6 +703,12 @@ def _build_repo_message(idx: int, repo: dict, gemini_api_key: Optional[str]) -> 
 
     if stars_today:
         parts.append(f"<b>Bugün eklenen yıldız</b>\n{_escape(str(stars_today))}")
+
+    if repo.get("score"):
+        fit = f"{repo['score']}/10"
+        if repo.get("reason"):
+            fit += f" — {repo['reason']}"
+        parts.append(f"<b>Sana uygunluk</b>\n{_escape(fit)}")
 
     if ai_text:
         ai_text = _truncate_nicely(ai_text, AI_TEXT_MAX_CHARS_PER_REPO)
@@ -580,16 +747,25 @@ def _build_repo_message(idx: int, repo: dict, gemini_api_key: Optional[str]) -> 
     return "\n\n".join(parts).strip()
 
 
-def build_messages(repos: list[dict], gemini_api_key: Optional[str]) -> list[str]:
+def build_messages(
+    repos: list[dict],
+    gemini_api_key: Optional[str],
+    profile: str = "",
+    personalized: bool = False,
+) -> list[str]:
     today_str = datetime.now().strftime("%d.%m.%Y")
-    messages: list[str] = [f"<b>GitHub Trending</b> — <i>{_escape(today_str)}</i>\nİlk <b>5</b> proje özeti ve fikirler."]
+    scope = "Sana en uygun" if personalized else "Trend listesinden"
+    messages: list[str] = [
+        f"<b>GitHub Trending</b> — <i>{_escape(today_str)}</i>\n"
+        f"{scope} <b>{len(repos)}</b> yeni proje (daha önce gönderilenler hariç)."
+    ]
 
     if not repos:
-        messages.append("Bugün için trend olan depo bulunamadı.")
+        messages.append("Bugün için daha önce gönderilmemiş trend depo bulunamadı.")
         return messages
 
     for idx, repo in enumerate(repos, start=1):
-        messages.append(_build_repo_message(idx, repo, gemini_api_key))
+        messages.append(_build_repo_message(idx, repo, gemini_api_key, profile))
 
     return messages
 
@@ -626,6 +802,9 @@ def _split_telegram_text(text: str, limit: int = TELEGRAM_MESSAGE_LIMIT) -> list
 
 
 def send_telegram_message(bot_token: str, chat_id: str, text: str) -> None:
+    if DRY_RUN:
+        print("----- [DRY_RUN] Telegram mesajı -----\n" + text + "\n")
+        return
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     for part in _split_telegram_text(text):
         payload = {
@@ -638,12 +817,71 @@ def send_telegram_message(bot_token: str, chat_id: str, text: str) -> None:
         response.raise_for_status()
 
 
+def build_warning_message() -> Optional[str]:
+    if not WARNINGS:
+        return None
+    items = WARNINGS[:10]
+    extra = len(WARNINGS) - len(items)
+    lines = ["<b>⚠️ Bot uyarıları</b>"] + [f"• {_escape(w)}" for w in items]
+    if extra > 0:
+        lines.append(f"• ... ve {extra} uyarı daha")
+    return "\n".join(lines)
+
+
+def run(bot_token: str, chat_id: str, gemini_api_key: Optional[str]) -> None:
+    if not gemini_api_key:
+        _warn("GEMINI_API_KEY tanımlı değil; özet, fikir ve kişiselleştirme kapalı.")
+
+    # Günlük liste önce gelir; tekrarlar elendikçe aday kalmasın diye haftalık listeyle tamamlanır.
+    candidates = parse_trending_repos(fetch_trending_html("daily"), limit=CANDIDATE_LIMIT)
+    try:
+        weekly = parse_trending_repos(fetch_trending_html("weekly"), limit=CANDIDATE_LIMIT)
+    except requests.RequestException as e:
+        _warn(f"Haftalık trending alınamadı: {_short_error(e)}")
+        weekly = []
+    known = {r["full_name"].lower() for r in candidates}
+    candidates += [r for r in weekly if r["full_name"].lower() not in known]
+    if not candidates:
+        _warn("Trending sayfasından hiç repo okunamadı; GitHub sayfa yapısı değişmiş olabilir.")
+
+    seen = load_seen()
+    fresh = filter_unseen(candidates, seen)
+    print(f"[BILGI] {len(candidates)} aday, {len(fresh)} tanesi daha önce gönderilmemiş.")
+
+    profile = load_profile()
+    personalized = bool(gemini_api_key and profile and fresh)
+    if personalized:
+        selected = rank_by_profile(gemini_api_key, fresh, profile, limit=DIGEST_SIZE)
+    else:
+        selected = fresh[:DIGEST_SIZE]
+
+    for msg in build_messages(selected, gemini_api_key, profile, personalized):
+        send_telegram_message(bot_token, chat_id, msg)
+
+    if not DRY_RUN:
+        save_seen(seen, selected)
+
+    warning_msg = build_warning_message()
+    if warning_msg:
+        send_telegram_message(bot_token, chat_id, warning_msg)
+
+
 def main() -> None:
     bot_token, chat_id, gemini_api_key = load_config()
-    html = fetch_trending_html()
-    repos = parse_trending_repos(html, limit=5)
-    for msg in build_messages(repos, gemini_api_key):
-        send_telegram_message(bot_token, chat_id, msg)
+    try:
+        run(bot_token, chat_id, gemini_api_key)
+    except Exception as e:
+        # Beklenmeyen hata: Telegram'a haber ver, sonra workflow kırmızı görünsün diye tekrar fırlat.
+        try:
+            send_telegram_message(
+                bot_token,
+                chat_id,
+                f"<b>❌ GitHub Trending botu hata verdi</b>\n{_escape(_short_error(e))}: "
+                f"{_escape(str(e).replace(bot_token, '***')[:300])}\nAyrıntı için GitHub Actions loguna bak.",
+            )
+        except Exception:
+            pass
+        raise
 
 
 if __name__ == "__main__":
