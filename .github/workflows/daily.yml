@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: write  # keepalive: zamanlanmış workflow'un 60 gün sonra kapanmasını önler
 
 concurrency:
   group: daily-digest
@@ -38,3 +39,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
 
+      - name: Keepalive (prevent auto-disable after 60 days)
+        if: always()
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/daily.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
