@@ -113,9 +113,9 @@ def parse_trending_repos(html: str, limit: int = 10) -> list[dict]:
         if not a_tag:
             continue
 
-        full_name = " ".join(a_tag.get_text(strip=True).split())
-        full_name = full_name.replace(" / ", "/")
-        url = "https://github.com" + a_tag.get("href", "")
+        href = (a_tag.get("href") or "").strip()
+        full_name = href.strip("/") or re.sub(r"\s*/\s*", "/", a_tag.get_text(" ", strip=True))
+        url = "https://github.com/" + full_name
 
         # Açıklama
         desc_tag = article.select_one("p")
