@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write  # seen_repos.json'u geri commit etmek için
   actions: write  # keepalive: zamanlanmış workflow'un 60 gün sonra kapanmasını önler
 
 concurrency:
@@ -38,6 +38,17 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+          INTEREST_PROFILE: ${{ secrets.INTEREST_PROFILE }}
+
+      - name: Save sent repos (avoid repeats)
+        run: |
+          if [ -n "$(git status --porcelain seen_repos.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add seen_repos.json
+            git commit -m "chore: update sent repos list"
+            git push
+          fi
 
       - name: Keepalive (prevent auto-disable after 60 days)
         if: always()
