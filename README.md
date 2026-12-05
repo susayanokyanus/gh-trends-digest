@@ -46,6 +46,13 @@ Each run sends:
   - **Fikirler** (exactly 4 single-sentence ideas; never omitted)
   - Repo link
 
+## Personalization, no repeats, alerts
+
+- **Interest profile**: edit `profile.txt` (or set the `INTEREST_PROFILE` secret to keep it private). Gemini scores the daily + weekly trending candidates against it and sends the best 5, with a "Sana uygunluk" score.
+- **No repeats**: sent repos are stored in `seen_repos.json` (committed back by the workflow) and skipped for 90 days (`SEEN_TTL_DAYS`).
+- **Alerts**: Gemini/scraping problems are sent to Telegram as a "⚠️ Bot uyarıları" message; a crash sends "❌" and fails the workflow.
+- **Dry run**: `DRY_RUN=1 ./venv/bin/python main.py` prints messages instead of sending them.
+
 ## Run locally
 
 ```bash
@@ -65,6 +72,7 @@ Add:
 - `TELEGRAM_CHAT_ID`
 - `GEMINI_API_KEY` (optional)
 - `GEMINI_MODEL` (optional, recommended: `gemini-flash-latest`)
+- `INTEREST_PROFILE` (optional, overrides `profile.txt`)
 
 ### Test manually
 
