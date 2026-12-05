@@ -16,7 +16,10 @@ AI_ENRICH_LIMIT = 5
 GEMINI_DEBUG = os.getenv("GEMINI_DEBUG", "").strip() in {"1", "true", "True", "yes", "YES"}
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip() or "gemini-flash-latest"
 # 404 durumunda sırayla denenecek modeller (eski 1.5 modelleri kapatıldı)
-GEMINI_FALLBACK_MODELS = ["gemini-flash-latest", "gemini-2.5-flash"]
+GEMINI_FALLBACK_MODELS = ["gemini-flash-latest", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+GEMINI_TIMEOUT_S = int(os.getenv("GEMINI_TIMEOUT_S", "60") or 60)  # tek istek için bekleme süresi
+GEMINI_BUDGET_S = int(os.getenv("GEMINI_BUDGET_S", "360") or 360)  # bir çalıştırmada Gemini'ye ayrılan toplam süre
+GEMINI_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 DIGEST_SIZE = 5  # Telegram'a gönderilecek repo sayısı
 CANDIDATE_LIMIT = 25  # Trending sayfasından değerlendirilecek aday sayısı
 SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seen_repos.json")
@@ -334,6 +337,75 @@ def _gemini_generate_content(
     )
 
 
+class GeminiUnavailable(requests.RequestException):
+    """Gemini bu çalıştırmada devre dışı bırakıldı (süre bütçesi doldu veya art arda başarısız)."""
+
+
+_GEMINI_STATE = {"started": None, "fails": 0, "disabled": False, "good_model": None}
+
+
+def _disable_gemini(reason: str) -> None:
+    if not _GEMINI_STATE["disabled"]:
+        _GEMINI_STATE["disabled"] = True
+        _warn(f"Gemini bu çalıştırmada kapatıldı ({reason}); kalan repolar AI özeti olmadan gönderildi.")
+
+
+def _gemini_call(api_key: str, prompt: str, max_tokens: int = 1400, json_mode: bool = False) -> str:
+    """
+    Gemini'yi model yedekleriyle çağırır.
+    - 404 (model yok), 429/5xx (yoğunluk) ve zaman aşımında sıradaki modele geçer.
+    - Toplam süre bütçesi aşılırsa ya da art arda 2 çağrı tamamen başarısız olursa
+      Gemini'yi bu çalıştırma için kapatır; böylece workflow uzayıp zaman aşımına düşmez.
+    """
+    import time
+
+    if _GEMINI_STATE["disabled"]:
+        raise GeminiUnavailable("Gemini devre dışı")
+    if _GEMINI_STATE["started"] is None:
+        _GEMINI_STATE["started"] = time.monotonic()
+
+    models: list[str] = []
+    for m in [_GEMINI_STATE["good_model"], GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]:
+        if m and m not in models:
+            models.append(m)
+
+    last_err: Optional[Exception] = None
+    for model in models:
+        remaining = GEMINI_BUDGET_S - (time.monotonic() - _GEMINI_STATE["started"])
+        if remaining < 10:
+            _disable_gemini("süre bütçesi doldu")
+            raise GeminiUnavailable("Gemini süre bütçesi doldu")
+        try:
+            text = _gemini_generate_content(
+                api_key, model, prompt, int(min(GEMINI_TIMEOUT_S, remaining)),
+                max_tokens=max_tokens, json_mode=json_mode,
+            )
+            _GEMINI_STATE["fails"] = 0
+            if model != _GEMINI_STATE["good_model"]:
+                print(f"[BILGI] Gemini modeli: {model}")
+            _GEMINI_STATE["good_model"] = model
+            return text
+        except requests.HTTPError as e:
+            status = getattr(e.response, "status_code", None)
+            print(f"[BILGI] Gemini {model} HTTP {status}, sıradaki model deneniyor")
+            last_err = e
+            if status == 404 or status in GEMINI_RETRYABLE_STATUS:
+                time.sleep(2)
+                continue
+            # 400/401/403: anahtar veya istek hatası, diğer modeller de çözmez
+            _disable_gemini(f"HTTP {status}; GEMINI_API_KEY'i kontrol et")
+            raise GeminiUnavailable(f"Gemini HTTP {status}") from e
+        except (requests.Timeout, requests.ConnectionError) as e:
+            print(f"[BILGI] Gemini {model} {type(e).__name__}, sıradaki model deneniyor")
+            last_err = e
+            continue
+
+    _GEMINI_STATE["fails"] += 1
+    if _GEMINI_STATE["fails"] >= 2:
+        _disable_gemini("art arda yanıt alınamadı")
+    raise last_err or GeminiUnavailable("Gemini yanıt vermedi")
+
+
 def gemini_use_cases(
     api_key: str,
     repo: dict,
@@ -404,37 +476,9 @@ def gemini_use_cases(
     )
 
     try:
-        # Bazı hesaplarda model isimleri farklı olabiliyor; 404 alırsak alternatifleri dene.
-        model_candidates = [GEMINI_MODEL]
-        for alt in GEMINI_FALLBACK_MODELS:
-            if alt not in model_candidates:
-                model_candidates.append(alt)
-
-        last_err: Optional[Exception] = None
-        text = ""
-        for model in model_candidates:
-            try:
-                text = _gemini_generate_content(api_key, model, prompt, timeout_s)
-                if GEMINI_DEBUG and model != GEMINI_MODEL:
-                    print(f"[GEMINI_DEBUG] Model fallback ile başarılı: {model}")
-                break
-            except requests.HTTPError as e:
-                last_err = e
-                # 404 -> model/method bulunamadı, alternatif dene
-                status = getattr(e.response, "status_code", None)
-                if GEMINI_DEBUG:
-                    print(f"[GEMINI_DEBUG] Gemini HTTPError (model={model}, status={status})")
-                if status == 404:
-                    continue
-                raise
-            except requests.RequestException as e:
-                last_err = e
-                raise
-
-        if not text and last_err:
-            raise last_err
-
-        text = _clean_llm_text(text)
+        text = _clean_llm_text(_gemini_call(api_key, prompt))
+    except GeminiUnavailable:
+        return ""  # zaten tek bir uyarıyla bildirildi
     except (requests.RequestException, ValueError, KeyError, IndexError) as e:
         _warn(f"Gemini çağrısı başarısız ({name}): {_short_error(e)}")
         return ""
@@ -471,17 +515,7 @@ def gemini_use_cases(
 
     try:
         for _ in range(2):
-            text2 = ""
-            for model in model_candidates:
-                try:
-                    text2 = _gemini_generate_content(api_key, model, retry_prompt, timeout_s)
-                    break
-                except requests.HTTPError as e:
-                    status = getattr(e.response, "status_code", None)
-                    if status == 404:
-                        continue
-                    raise
-            text2 = _clean_llm_text(text2).strip()
+            text2 = _clean_llm_text(_gemini_call(api_key, retry_prompt)).strip()
             if is_good(text2):
                 summary_raw, bullets_raw = _parse_gemini_output(text2)
                 summary_norm = _normalize_summary(summary_raw or "")
@@ -490,6 +524,8 @@ def gemini_use_cases(
                     return "Özet: " + summary_norm + "\nFikirler:\n" + "\n".join(
                         f"• {b}" for b in bullets_norm
                     )
+    except GeminiUnavailable:
+        return ""
     except (requests.RequestException, ValueError, KeyError, IndexError) as e:
         _warn(f"Gemini tekrar denemesi başarısız ({name}): {_short_error(e)}")
 
@@ -590,18 +626,8 @@ def rank_by_profile(api_key: str, repos: list[dict], profile: str, limit: int = 
         "Sadece JSON dizi döndür, başka metin yazma. Biçim:\n"
         '[{"repo": "owner/name", "score": 8, "reason": "..."}]'
     )
-    url_models = [GEMINI_MODEL] + [m for m in GEMINI_FALLBACK_MODELS if m != GEMINI_MODEL]
     try:
-        text = ""
-        for model in url_models:
-            try:
-                text = _gemini_generate_content(api_key, model, prompt, 45, max_tokens=4000, json_mode=True)
-                break
-            except requests.HTTPError as e:
-                if getattr(e.response, "status_code", None) == 404:
-                    continue
-                raise
-        data = _extract_json(text)
+        data = _extract_json(_gemini_call(api_key, prompt, max_tokens=4000, json_mode=True))
         scores: dict[str, tuple[int, str]] = {}
         for item in data:
             name = str(item.get("repo", "")).strip().lower()
